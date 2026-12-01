@@ -72,6 +72,57 @@ class EvidenceCheck(unittest.TestCase):
         self.assertEqual(pin['conversation'], 'house-a')
         self.assertEqual(self.check(**pin).returncode, 0)
 
+    def connector_pin(self, name='saved-conversation.reader_1'):
+        path = self.db.with_name('connector-export.json')
+        path.write_text(json.dumps({
+            'schema_version': 1, 'connector': name, 'conversation_id': 'connector-conversation',
+            'coverage': {'status': 'partial', 'gaps': []},
+            'messages': [{
+                'message_id': 'one', 'role': 'assistant', 'created_at': None, 'updated_at': None,
+                'text': 'Дословная цитата для проверки', 'url': 'https://example.invalid/one',
+                'content_omitted': False, 'evidence_kind': 'search_excerpt', 'start_offset': 0, 'end_offset': 27
+            }]
+        }), encoding='utf-8')
+        with ArchiveForTest(self.db) as archive:
+            archive.import_file(path, 'connector_evidence', 'offline', 'unused', 'owner')
+            hit = next(hit for hit in archive.search('owner', 'цитата')['hits']
+                       if hit['source'] == f'connector_evidence:{name}')
+        quote_file = self.db.with_name('connector-quote.txt')
+        quote_file.write_text('цитата для проверки', encoding='utf-8')
+        pin = subprocess.run([sys.executable, 'runtime.py', '--db', str(self.db), '--owner', 'owner',
+                              'pin-evidence', hit['record_id'], str(quote_file)],
+                             text=True, capture_output=True)
+        self.assertEqual(pin.returncode, 0, pin.stderr)
+        return json.loads(pin.stdout)
+
+    def test_scoped_connector_pin_verifies_exact_observation(self):
+        pin = self.connector_pin()
+        self.assertEqual(pin['source'], 'connector_evidence:saved-conversation.reader_1')
+        verified = self.check(**pin)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertEqual(json.loads(verified.stdout)['status'], 'matched_current_observation')
+        wrong_connector = self.check(**{**pin, 'source':'connector_evidence:another-reader'})
+        self.assertEqual(wrong_connector.returncode, 3, wrong_connector.stderr)
+        self.assertEqual(json.loads(wrong_connector.stdout)['status'], 'record_outside_claim_scope')
+
+    def test_non_source_formats_and_malformed_connector_scopes_fail_closed(self):
+        for source in ('other', 'connector_evidence', 'connector_evidence:',
+                       'connector_evidence:two:parts', 'connector_evidence:bad/name',
+                       'connector_evidence:bad name', 'connector_evidence:bad\nname',
+                       'connector_evidence:' + 'a' * 513):
+            with self.subTest(source=source):
+                out = self.check(source=source)
+                self.assertEqual(out.returncode, 2, out.stderr)
+                self.assertEqual(json.loads(out.stderr)['message'], 'Unknown source format')
+
+    def test_import_rejects_connector_outside_archive_source_grammar(self):
+        for name in ('bad name', 'nested:scope', 'folder/name', 'test\treader', 'a' * 513):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, '^Invalid connector$'):
+                    self.connector_pin(name)
+        with ArchiveForTest(self.db) as archive:
+            self.assertEqual(archive.search('owner', 'цитата')['hits'], [])
+
     def test_no_archive_creation_or_wrong_owner_read(self):
         missing = self.db.with_name('missing.sqlite')
         self.assertEqual(self.check(db=missing).returncode, 2)
