@@ -232,14 +232,89 @@ class Archive:
   raw=self.db.execute('SELECT content FROM blobs WHERE hash=?',(row['blob_hash'],)).fetchone()[0]
   return {'record':record,'revisions':revisions,'context':context,'context_order':'observed import order (not inferred chronology)','raw_source':raw.decode('utf-8',errors='replace'),'raw_source_display':'UTF-8 preview; original bytes stored unchanged in SQLite','scope':'single local archive owner'}
 
+def _read_evidence_file(path):
+ with path.open('rb') as stream:
+  raw=stream.read(65537)
+ if len(raw)>65536:raise ValueError('Evidence input exceeds 64 KiB')
+ try:return raw.decode('utf-8')
+ except UnicodeError:raise ValueError('Evidence input must be UTF-8') from None
+
+def _read_current_evidence(path,owner,record_id,scope=None):
+ require_string(owner,'owner')
+ db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)
+ db.row_factory=sqlite3.Row
+ try:
+  archive_owner=db.execute("SELECT value FROM meta WHERE key='owner'").fetchone()
+  if not archive_owner or archive_owner[0]!=owner:raise PermissionError('Archive owner mismatch')
+  query="""SELECT r.id,r.current_revision,r.source,r.account,r.conversation,v.hash,v.payload
+    FROM records r JOIN revisions v ON v.seq=r.current_revision AND v.record_id=r.id WHERE r.id=?"""
+  if scope is not None:
+   return db.execute(query+" AND r.source=? AND r.account=? AND r.conversation=?", (record_id,*scope)).fetchone()
+  return db.execute(query,(record_id,)).fetchone()
+ finally:db.close()
+
+def pin_evidence(path,owner,record_id,quote_file):
+ """Pin a unique, exact quote in the selected local record."""
+ if not re.fullmatch('[0-9a-f]{64}',record_id):raise ValueError('Invalid record identifier')
+ quote=_read_evidence_file(quote_file)
+ if not quote.strip() or len(quote)>8192:raise ValueError('Invalid quote length')
+ row=_read_current_evidence(path,owner,record_id)
+ if row is None:raise KeyError('Record not found')
+ text=json.loads(row['payload'])['text']
+ start=text.find(quote)
+ if start<0:raise ValueError('No exact match in selected record')
+ if text.find(quote,start+1)>=0:raise ValueError('Quote not unique; select a longer fragment')
+ return {'source':row['source'],'account':row['account'],'conversation':row['conversation'],
+         'record_id':row['id'],'revision':row['current_revision'],'content_hash':row['hash'],
+         'start':start,'end':start+len(quote),'quote':quote}
+
+def verify_evidence(path, owner, evidence_file):
+ """Check one exact quoted span against the current local observation."""
+ require_string(owner, 'owner')
+ claim=json.loads(_read_evidence_file(evidence_file))
+ expected={'record_id','revision','content_hash','source','account','conversation','start','end','quote'}
+ if not isinstance(claim,dict) or set(claim)!=expected:raise ValueError('Invalid evidence manifest fields')
+ for field in ('record_id','content_hash'):
+  if not isinstance(claim[field],str) or not re.fullmatch('[0-9a-f]{64}',claim[field]):
+   raise ValueError('Invalid evidence identifier')
+ if not isinstance(claim['source'],str) or claim['source'] not in FORMATS:raise ValueError('Unknown source format')
+ require_string(claim['account'],'account')
+ require_string(claim['conversation'],'conversation')
+ revision,start,end=(claim[k] for k in ('revision','start','end'))
+ quote=claim['quote']
+ if (any(type(x) is not int for x in (revision,start,end)) or not 0<revision<2**63
+     or not 0<=start<end<=MAX_FILE or not isinstance(quote,str) or not quote.strip() or len(quote)>8192):
+  raise ValueError('Invalid evidence revision or span')
+ row=_read_current_evidence(path,owner,claim['record_id'],
+     (claim['source'],claim['account'],claim['conversation']))
+ result={'status':'record_outside_claim_scope','scope':'one local observation; not factual verification'}
+ if row is None:return result
+ if row['current_revision']!=revision:
+  return {**result,'status':'revision_changed','current_revision':row['current_revision']}
+ payload=json.loads(row['payload'])
+ if row['hash']!=claim['content_hash'] or digest(canonical({k:v for k,v in payload.items() if k!='locator'}).encode())!=row['hash']:
+  return {**result,'status':'content_hash_mismatch'}
+ text=payload['text']
+ if end>len(text) or text[start:end]!=quote:return {**result,'status':'span_mismatch'}
+ return {**result,'status':'matched_current_observation','revision':revision}
+
+
 def main():
  parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--db',required=True,type=Path);parser.add_argument('--owner',required=True);sub=parser.add_subparsers(dest='cmd',required=True)
  imp=sub.add_parser('import');imp.add_argument('file',type=Path);imp.add_argument('--format',choices=sorted(FORMATS),required=True);imp.add_argument('--account',required=True);imp.add_argument('--conversation',required=True)
  bundle=sub.add_parser('bundle');bundle.add_argument('file',type=Path)
  search=sub.add_parser('search');search.add_argument('query');search.add_argument('--limit',type=int,default=20)
  view=sub.add_parser('view');view.add_argument('record_id');sub.add_parser('coverage')
+ verify=sub.add_parser('verify-evidence');verify.add_argument('manifest',type=Path)
+ pin=sub.add_parser('pin-evidence');pin.add_argument('record_id');pin.add_argument('quote_file',type=Path)
  args=parser.parse_args();archive=None
  try:
+  if args.cmd=='pin-evidence':
+   print(json.dumps(pin_evidence(args.db,args.owner,args.record_id,args.quote_file),ensure_ascii=False,indent=2));return 0
+  if args.cmd=='verify-evidence':
+   result=verify_evidence(args.db,args.owner,args.manifest)
+   print(json.dumps(result,ensure_ascii=False,indent=2))
+   return 0 if result['status']=='matched_current_observation' else 3
   archive=Archive(args.db,args.owner)
   if args.cmd=='import':result=archive.import_file(args.file,args.format,args.account,args.conversation,args.owner)
   elif args.cmd=='bundle':result=archive.import_bundle(args.file,args.owner)
