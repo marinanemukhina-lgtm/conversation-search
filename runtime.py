@@ -11,7 +11,21 @@ from urllib.parse import urlsplit
 
 MAX_FILE=8*1024*1024
 MAX_BUNDLE=24*1024*1024
-FORMATS={'telegram','chatgpt','whatsapp','eml','connector_evidence'}
+CONNECTOR_FORMAT='connector_evidence'
+DIRECT_FORMATS={'telegram','chatgpt','whatsapp','eml'}
+FORMATS=DIRECT_FORMATS|{CONNECTOR_FORMAT}
+CONNECTOR_NAME=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,511}')
+
+def is_connector_name(value):
+ return isinstance(value,str) and CONNECTOR_NAME.fullmatch(value) is not None
+
+def require_archive_source(value):
+ if isinstance(value,str):
+  if value in DIRECT_FORMATS:return
+  prefix,separator,name=value.partition(':')
+  if prefix==CONNECTOR_FORMAT and separator and is_connector_name(name):return
+ raise ValueError('Unknown source format')
+
 
 def digest(data:bytes)->str:return hashlib.sha256(data).hexdigest()
 def canonical(value)->str:return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
@@ -37,13 +51,15 @@ def parse(raw:bytes,fmt:str,conversation:str):
   if len(text)>100000:raise ValueError('Message too large for pilot')
   utc,status=timestamp(time)
   out.append(dict(origin=str(origin),conversation=str(conv),author=str(author) if author is not None else None,timestamp_raw=time,timestamp_utc=utc,time_status=status,text=text,locator=locator,reply_to=str(reply) if reply is not None else None))
- if fmt=='connector_evidence':
+ if fmt==CONNECTOR_FORMAT:
   obj=json.loads(raw)
   if not isinstance(obj,dict) or obj.get('schema_version')!=1:raise ValueError('Unsupported evidence schema')
-  require_string(obj.get('connector'),'connector');conv=require_string(obj.get('conversation_id'),'conversation_id')
+  connector=obj.get('connector')
+  if not is_connector_name(connector):raise ValueError('Invalid connector')
+  conv=require_string(obj.get('conversation_id'),'conversation_id')
   coverage=obj.get('coverage')
   if not isinstance(coverage,dict) or coverage.get('status') not in {'partial','unknown'} or not isinstance(coverage.get('gaps'),list) or any(not isinstance(g,str) for g in coverage['gaps']):raise ValueError('Connector coverage must remain partial or unknown')
-  metadata={'source':fmt+':'+obj['connector'],'conversation':conv,'coverage_status':coverage['status']}
+  metadata={'source':fmt+':'+connector,'conversation':conv,'coverage_status':coverage['status']}
   gaps=['Selected connector messages only; not the whole account or conversation.']+coverage['gaps']
   if not isinstance(obj.get('messages'),list):raise ValueError('Missing evidence messages')
   for i,m in enumerate(obj['messages']):
@@ -63,7 +79,7 @@ def parse(raw:bytes,fmt:str,conversation:str):
    start=m.get('start_offset');end=m.get('end_offset')
    if not isinstance(start,int) or not isinstance(end,int) or start<0 or end<start:raise ValueError('Invalid text offsets')
    add(mid,conv,m['role'],m['created_at'],m.get('text'),f'/messages/{i}')
-   out[-1].update(source_url=url,updated_at=m['updated_at'],evidence_kind=m['evidence_kind'],start_offset=start,end_offset=end,connector=obj['connector'])
+   out[-1].update(source_url=url,updated_at=m['updated_at'],evidence_kind=m['evidence_kind'],start_offset=start,end_offset=end,connector=connector)
    if m['evidence_kind']!='complete_message':gaps.append('Partial text or search excerpt: '+mid)
  elif fmt=='telegram':
   obj=json.loads(raw)
@@ -260,6 +276,7 @@ def pin_evidence(path,owner,record_id,quote_file):
  if not quote.strip() or len(quote)>8192:raise ValueError('Invalid quote length')
  row=_read_current_evidence(path,owner,record_id)
  if row is None:raise KeyError('Record not found')
+ require_archive_source(row['source'])
  text=json.loads(row['payload'])['text']
  start=text.find(quote)
  if start<0:raise ValueError('No exact match in selected record')
@@ -277,7 +294,7 @@ def verify_evidence(path, owner, evidence_file):
  for field in ('record_id','content_hash'):
   if not isinstance(claim[field],str) or not re.fullmatch('[0-9a-f]{64}',claim[field]):
    raise ValueError('Invalid evidence identifier')
- if not isinstance(claim['source'],str) or claim['source'] not in FORMATS:raise ValueError('Unknown source format')
+ require_archive_source(claim['source'])
  require_string(claim['account'],'account')
  require_string(claim['conversation'],'conversation')
  revision,start,end=(claim[k] for k in ('revision','start','end'))
